@@ -55,9 +55,14 @@ func Download(input string) (DownloadedAudio, error) {
 	var audio DownloadedAudio
 
 	if err := audio.fetchAudio(request); err != nil {
-		return audio, err
+		return audio, fmt.Errorf("fetching audio failed: %w", err)
 	}
 
+	if err := audio.fetchInfo(request); err != nil {
+		return audio, fmt.Errorf("fetching audio info failed: %w", err)
+	}
+
+	return audio, nil
 }
 
 func (audio *DownloadedAudio) fetchAudio(request DownloadRequest) error {
@@ -139,6 +144,68 @@ func (audio *DownloadedAudio) fetchAudio(request DownloadRequest) error {
 
 	audio.Data = out.Bytes()
 	return nil
+}
+
+func (audio *DownloadedAudio) fetchInfo(request DownloadRequest) error {
+
+	args := []string{
+		"--no-playlist",
+		"--no-warnings",
+		"--no-progress",
+		"--print", "title", // названия трека
+		"--print", "uploader", // имени исполнителя
+		request.URL,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("yt-dlp stdout pipe failed: %w", err)
+	}
+
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("yt-dlp stderr pipe failed: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("yt-dlp start failed: %w", err)
+	}
+
+	defer func() { _ = cmd.Process.Kill() }()
+
+	outScanner := bufio.NewScanner(stdout)
+	errScanner := bufio.NewScanner(stderr)
+
+	errCh := make(chan scanResult, 1)
+	outCh := make(chan scanResult, 1)
+
+	go listenScanner(errCh, errScanner)
+	go listenScanner(outCh, outScanner)
+
+	errResult := <-errCh
+	outResult := <-outCh
+
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("yt-dlp: %w; stderr: %s", err, strings.Join(errResult.lines, "\n"))
+	}
+
+	if errResult.err != nil {
+		return fmt.Errorf("yt-dlp stderr read failed: %w", errResult.err)
+	}
+	if outResult.err != nil {
+		return fmt.Errorf("yt-dlp stdout read failed: %w", outResult.err)
+	}
+
+	audio.Title = outResult.lines[0]
+	audio.Performer = outResult.lines[1]
+
+	return nil
+
 }
 
 func DownloadAudioInfo(ctx context.Context, url string) (AudioInfo, error) {
