@@ -6,12 +6,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os/exec"
 	"strings"
 	"time"
 )
-
-const fileLimit = 50 * 1024 * 1024 // 50мб
 
 type scanResult struct {
 	lines []string
@@ -19,13 +19,18 @@ type scanResult struct {
 }
 
 type DownloadRequest struct {
-	URL  string
-	Args []string
+	URL string
 
 	// DownloadSections is passed to yt-dlp as --download-sections value.
 	// Format is "[*]start-end" in seconds or HH:MM:SS, e.g. "*0:30-1:00".
 	// Empty string means the whole media is downloaded.
 	DownloadSections string
+}
+
+type audioInfo struct {
+	Title     string
+	Performer string
+	ThumbUrl  string
 }
 
 type DownloadedAudio struct {
@@ -39,20 +44,35 @@ func Download(input string) (DownloadedAudio, error) {
 
 	request := parseRequest(input)
 
-	var audio DownloadedAudio
-
-	if err := audio.fetchAudio(request); err != nil {
-		return audio, fmt.Errorf("fetching audio failed: %w", err)
+	data, err := fetchAudio(request)
+	if err != nil {
+		return DownloadedAudio{}, fmt.Errorf("fetching audio failed: %w", err)
 	}
 
-	if err := audio.fetchInfo(request); err != nil {
-		return audio, fmt.Errorf("fetching audio info failed: %w", err)
+	info, err := fetchInfo(request)
+	if err != nil {
+		return DownloadedAudio{}, fmt.Errorf("fetching audio info failed: %w", err)
 	}
 
-	return audio, nil
+	var thumbnail []byte
+
+	if info.ThumbUrl != "" {
+		var err error
+		thumbnail, err = fetchThumbnail(info.ThumbUrl)
+		if err != nil {
+			fmt.Printf("fetching thumbnail failed: %v\n", err)
+		}
+	}
+
+	return DownloadedAudio{
+		Data:      data,
+		Title:     info.Title,
+		Performer: info.Performer,
+		Thumbnail: thumbnail,
+	}, nil
 }
 
-func (audio *DownloadedAudio) fetchAudio(request DownloadRequest) error {
+func fetchAudio(request DownloadRequest) ([]byte, error) {
 
 	// Build yt-dlp and ffmpeg arguments
 	downloadArgs := []string{
@@ -63,6 +83,10 @@ func (audio *DownloadedAudio) fetchAudio(request DownloadRequest) error {
 		"--no-warnings",
 		"--quiet",
 		request.URL,
+	}
+
+	if request.DownloadSections != "" {
+		downloadArgs = append(downloadArgs, "--download-sections", request.DownloadSections)
 	}
 
 	handleArgs := []string{
@@ -98,18 +122,18 @@ func (audio *DownloadedAudio) fetchAudio(request DownloadRequest) error {
 	// connecting download stdout and handle stdin pipes
 	downloadStdout, err := downloadCmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("creating download (yt-dlp) stdout pipe error: %w", err)
+		return nil, fmt.Errorf("creating download (yt-dlp) stdout pipe error: %w", err)
 	}
 	handleCmd.Stdin = downloadStdout
 
 	// start commands (download must starts first)
 
 	if err := downloadCmd.Start(); err != nil {
-		return fmt.Errorf("start download (yt-dlp) error: %w", err)
+		return nil, fmt.Errorf("start download (yt-dlp) error: %w", err)
 	}
 
 	if err := handleCmd.Start(); err != nil {
-		return fmt.Errorf("start handle (ffmpeg) error: %w", err)
+		return nil, fmt.Errorf("start handle (ffmpeg) error: %w", err)
 	}
 
 	// Wait for both processes to finish
@@ -120,20 +144,21 @@ func (audio *DownloadedAudio) fetchAudio(request DownloadRequest) error {
 	if handleWait != nil {
 		downloadCancel()
 		_ = downloadCmd.Wait()
-		return fmt.Errorf("handle (ffmpeg) failed: %w error: %s", handleWait, handleErr.String())
+		return nil, fmt.Errorf("handle (ffmpeg) failed: %w error: %s", handleWait, handleErr.String())
 	}
 
 	downloadWait := downloadCmd.Wait()
 
 	if downloadWait != nil {
-		return fmt.Errorf("download (yt-dlp) failed: %w error: %s", downloadWait, downloadErr.String())
+		return nil, fmt.Errorf("download (yt-dlp) failed: %w error: %s", downloadWait, downloadErr.String())
 	}
 
-	audio.Data = out.Bytes()
-	return nil
+	return out.Bytes(), nil
 }
 
-func (audio *DownloadedAudio) fetchInfo(request DownloadRequest) error {
+func fetchInfo(request DownloadRequest) (audioInfo, error) {
+
+	var info audioInfo
 
 	args := []string{
 		"--no-playlist",
@@ -141,6 +166,7 @@ func (audio *DownloadedAudio) fetchInfo(request DownloadRequest) error {
 		"--no-progress",
 		"--print", "title", // названия трека
 		"--print", "uploader", // имени исполнителя
+		"--print", "%(thumbnail)s",
 		request.URL,
 	}
 
@@ -151,16 +177,16 @@ func (audio *DownloadedAudio) fetchInfo(request DownloadRequest) error {
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("yt-dlp stdout pipe failed: %w", err)
+		return info, fmt.Errorf("yt-dlp stdout pipe failed: %w", err)
 	}
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return fmt.Errorf("yt-dlp stderr pipe failed: %w", err)
+		return info, fmt.Errorf("yt-dlp stderr pipe failed: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("yt-dlp start failed: %w", err)
+		return info, fmt.Errorf("yt-dlp start failed: %w", err)
 	}
 
 	defer func() { _ = cmd.Process.Kill() }()
@@ -178,21 +204,72 @@ func (audio *DownloadedAudio) fetchInfo(request DownloadRequest) error {
 	outResult := <-outCh
 
 	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("yt-dlp: %w; stderr: %s", err, strings.Join(errResult.lines, "\n"))
+		return info, fmt.Errorf("yt-dlp: failed: %w; stderr: %s", err, strings.Join(errResult.lines, "\n"))
 	}
 
 	if errResult.err != nil {
-		return fmt.Errorf("yt-dlp stderr read failed: %w", errResult.err)
+		return info, fmt.Errorf("yt-dlp stderr read failed: %w", errResult.err)
 	}
 	if outResult.err != nil {
-		return fmt.Errorf("yt-dlp stdout read failed: %w", outResult.err)
+		return info, fmt.Errorf("yt-dlp stdout read failed: %w", outResult.err)
 	}
 
-	audio.Title = outResult.lines[0]
-	audio.Performer = outResult.lines[1]
+	if len(outResult.lines) < 3 {
+		return info, fmt.Errorf("yt-dlp output is incomplete: %v", outResult.lines)
+	}
 
-	return nil
+	info.Title = outResult.lines[0]
+	info.Performer = outResult.lines[1]
+	info.ThumbUrl = outResult.lines[2]
+	return info, nil
 
+}
+
+func fetchThumbnail(url string) ([]byte, error) {
+
+	// Скачивание обложки
+	resp, err := http.Get(url)
+	if err != nil {
+		return nil, fmt.Errorf("fetching thumbnail failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Проверяем статус ответа
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fetching thumbnail failed: status %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 5*1024*1024)) // макс 5 МБ
+	if err != nil {
+		return nil, fmt.Errorf("reading thumbnail data failed: %w", err)
+	}
+
+	//  Обрабатываем через ffmpeg
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	args := []string{
+		"-i", "pipe:0",
+		"-vf", "scale=320:320:force_original_aspect_ratio=increase,crop=320:320",
+		"-q:v", "2",
+		"-f", "mjpeg",
+		"pipe:1",
+	}
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.Stdin = bytes.NewReader(data)
+
+	var cmdErr bytes.Buffer
+	cmd.Stderr = &cmdErr
+
+	var cmdOut bytes.Buffer
+	cmd.Stdout = &cmdOut
+
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg failed: %w; stderr: %s", err, cmdErr.String())
+	}
+
+	return cmdOut.Bytes(), nil
 }
 
 func listenScanner(resultCh chan<- scanResult, scanner *bufio.Scanner) {
@@ -226,7 +303,7 @@ func parseRequest(input string) DownloadRequest {
 			request.URL = arg
 
 		case strings.HasPrefix(arg, "*"):
-			request.DownloadSections = fmt.Sprintf("--download-sections %s", arg)
+			request.DownloadSections = arg
 		}
 	}
 
