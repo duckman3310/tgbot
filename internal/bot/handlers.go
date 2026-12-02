@@ -1,63 +1,77 @@
 package bot
 
 import (
-	"context"
 	"fmt"
+	"strings"
 	"tgbot/internal/downloader"
-	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
+var safeTitleReplacer = strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+
+// download audio and send it to user chat by request message
 func (bot *Bot) handleRequest(chatID int64, messageID int, messageText string) {
 
-	logBot(fmt.Sprintf("Получено: %s", messageText))
+	logBot(fmt.Sprintf("get: %s", messageText), chatID)
 
-	request := downloader.NewDownloadRequest(messageText)
-	fmt.Println(request.URL)
+	// preparing (delete and send messages)
 
-	infoCtx, infoCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer infoCancel()
+	if _, err := bot.API.Request(tgbotapi.NewDeleteMessage(chatID, messageID)); err != nil {
+		logErr("Cant delete user request message", err, chatID)
+	}
 
-	audioInfo, err := downloader.DownloadAudioInfo(infoCtx, request.URL)
+	statusMsg, err := bot.API.Send(tgbotapi.NewMessage(chatID, "Скачиваю аудио..."))
 	if err != nil {
-		logErr("Cant download audioInfo", err)
+		logErr("Cant send status message", err, chatID)
+	}
 
-		msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("Не удалось скачать информацию об аудио, ошибка: %v", err))
-		if _, err := bot.API.Send(msg); err != nil {
-			logErr("Cant send audioInfo download error", err)
-		}
+	audioData, err := downloader.Download(messageText)
+	if err != nil {
+		logErr("Cant download audio", err, chatID)
 		return
 	}
 
-	fmt.Println(audioInfo)
-	audioCtx, audioCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer audioCancel()
+	// create tg audio
 
-	audioData, err := downloader.DownloadAudio(audioCtx, request)
-	if err != nil {
-		logErr("Cant download audio", err)
-
-		msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("Не удалось скачать аудио, ошибка: %v", err))
-		if _, err := bot.API.Send(msg); err != nil {
-			logBot(fmt.Sprintf("Cant send audio download error: %v", err))
-		}
-		return
-	}
-
+	safeTitle := safeTitleReplacer.Replace(audioData.Title)
 	audio := tgbotapi.NewAudio(chatID, tgbotapi.FileBytes{
-		Name:  fmt.Sprintf("%s.%s", audioInfo.Title, audioInfo.Ext),
-		Bytes: audioData,
+		Name:  safeTitle + ".m4a",
+		Bytes: audioData.Data,
 	})
 
-	audio.Title = audioInfo.Title
-	audio.Performer = audioInfo.Uploader
+	audio.Title = audioData.Title
+	audio.Performer = audioData.Performer
+
+	audio.Thumb = tgbotapi.FileBytes{
+		Name:  safeTitle + "_thumb.jpg",
+		Bytes: audioData.Thumbnail,
+	}
+
+	// sending audio
+
+	if _, err := bot.API.Send(tgbotapi.NewEditMessageText(chatID, statusMsg.MessageID, "Отправляю: "+safeTitle)); err != nil {
+		logErr("Cant update status message to 'sending' step", err, chatID)
+		return
+	}
 
 	if _, err := bot.API.Send(audio); err != nil {
-		msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("Не удалось отправить аудио, ошибка: %v", err))
+
+		logErr("Cant send audio", err, chatID)
+
+		msg := tgbotapi.NewEditMessageText(chatID, statusMsg.MessageID, fmt.Sprintf("Не удалось отправить аудио, ошибка: %v", err))
 		if _, err := bot.API.Send(msg); err != nil {
-			logBot(fmt.Sprintf("Cant send audio send error: %v", err))
+			logErr("Cant update status message to 'audio send error'", err, chatID)
 		}
 		return
 	}
+
+	if _, err := bot.API.Request(tgbotapi.NewDeleteMessage(chatID, statusMsg.MessageID)); err != nil {
+		logErr("Cant delete status message", err, chatID)
+	}
+
+	// success end
+
+	logBot(fmt.Sprintf("sent success: %s", messageText), chatID)
+
 }
