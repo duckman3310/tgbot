@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -72,88 +74,148 @@ func Download(input string) (DownloadedAudio, error) {
 	}, nil
 }
 
+func fetchCodec(path string) (string, error) {
+
+	cmd := exec.Command("ffprobe",
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=codec_name",
+		"-of", "csv=p=0",
+		path,
+	)
+
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("ffprobe failed: %w", err)
+	}
+
+	codec := strings.TrimSpace(string(output))
+
+	if codec == "" {
+		return "", fmt.Errorf("no audio stream found")
+	}
+
+	return codec, nil
+}
+
 func fetchAudio(request DownloadRequest) ([]byte, error) {
 
-	// Build yt-dlp and ffmpeg arguments
-	downloadArgs := []string{
-		"-f", "bestaudio[ext=m4a]/bestaudio[ext=mp4]",
-		"-o", "-",
+	// create a temporary directory to store the downloaded file
+	tmpDir, err := os.MkdirTemp("", "audio-*")
+	if err != nil {
+		return nil, fmt.Errorf("cant create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	Args := []string{
+		"-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+		"-P", tmpDir,
 		"--no-playlist",
 		"--no-progress",
 		"--no-warnings",
-		"--quiet",
-		request.URL,
 	}
 
 	if request.DownloadSections != "" {
-		downloadArgs = append(downloadArgs, "--download-sections", request.DownloadSections)
+		Args = append(Args, "--download-sections", request.DownloadSections)
+	}
+	Args = append(Args, request.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	// command
+	cmd := exec.CommandContext(ctx, "yt-dlp", Args...)
+
+	// err buffer
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+
+	// download audio
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("cant start download (yt-dlp): %w", err)
 	}
 
-	handleArgs := []string{
-		"-i", "pipe:0",
-		"-c:a", "copy",
-		"-f", "mp4",
-		"-movflags", "frag_keyframe+empty_moov",
-		"pipe:1",
+	if err := cmd.Wait(); err != nil {
+		return nil, fmt.Errorf("download (yt-dlp) failed: %w; stderr: %s", err, errBuf.String())
 	}
 
-	// contexts
-	downloadCtx, downloadCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer downloadCancel()
+	// find the downloaded file
 
-	handleCtx, handleCancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer handleCancel()
+	files, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return nil, fmt.Errorf("cant read temp dir: %w", err)
+	}
 
-	// commands
-	downloadCmd := exec.CommandContext(downloadCtx, "yt-dlp", downloadArgs...)
-	handleCmd := exec.CommandContext(handleCtx, "ffmpeg", handleArgs...)
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no download files found in temp dir")
+	}
 
-	// err buffers
-	var downloadErr bytes.Buffer
-	downloadCmd.Stderr = &downloadErr
+	if files[0].IsDir() {
+		return nil, fmt.Errorf("downloaded file path was dir")
+	}
+
+	var audioPath string
+	for _, f := range files {
+		if !f.IsDir() && !strings.HasSuffix(f.Name(), ".part") {
+			audioPath = filepath.Join(tmpDir, f.Name())
+			break
+		}
+	}
+	if audioPath == "" {
+		return nil, fmt.Errorf("no audio file")
+	}
+
+	// check codec
+	codec, err := fetchCodec(audioPath)
+	if err != nil {
+		return nil, fmt.Errorf("fetching codec failed: %w", err)
+	}
+
+	// convert to m4a if needed
+	if codec != "aac" {
+		var err error
+		audioPath, err = ConvertAudio(audioPath)
+		if err != nil {
+			return nil, fmt.Errorf("cant convert audio: %w", err)
+		}
+	}
+
+	output, err := os.ReadFile(audioPath)
+	if err != nil {
+		return nil, fmt.Errorf("cant read audio file: %w", err)
+	}
+
+	return output, nil
+}
+
+// ConvertAudio converts the audio file to m4a format using ffmpeg,
+// returning the path to the converted file
+func ConvertAudio(audioFilePath string) (string, error) {
+
+	outputPath := strings.TrimSuffix(audioFilePath, filepath.Ext(audioFilePath)) + ".conv.m4a"
+
+	Args := []string{
+		"-i", audioFilePath,
+		"-f", "m4a",
+		"-c:a", "aac", "-b:a", "192k",
+		"-movflags", "+faststart",
+		outputPath,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", Args...)
 
 	var handleErr bytes.Buffer
-	handleCmd.Stderr = &handleErr
+	cmd.Stderr = &handleErr
 
-	// out (audio file) buffer
-	var out bytes.Buffer
-	handleCmd.Stdout = &out
-
-	// connecting download stdout and handle stdin pipes
-	downloadStdout, err := downloadCmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("creating download (yt-dlp) stdout pipe error: %w", err)
-	}
-	handleCmd.Stdin = downloadStdout
-
-	// start commands (download must starts first)
-
-	if err := downloadCmd.Start(); err != nil {
-		return nil, fmt.Errorf("start download (yt-dlp) error: %w", err)
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("handle (ffmpeg) failed: %w; stderr: %s", err, handleErr.String())
 	}
 
-	if err := handleCmd.Start(); err != nil {
-		return nil, fmt.Errorf("start handle (ffmpeg) error: %w", err)
-	}
-
-	// Wait for both processes to finish
-	handleWait := handleCmd.Wait()
-
-	// If ffmpeg fails, cancel the context to kill yt-dlp immediately
-	// instead of waiting for timeout.
-	if handleWait != nil {
-		downloadCancel()
-		_ = downloadCmd.Wait()
-		return nil, fmt.Errorf("handle (ffmpeg) failed: %w error: %s", handleWait, handleErr.String())
-	}
-
-	downloadWait := downloadCmd.Wait()
-
-	if downloadWait != nil {
-		return nil, fmt.Errorf("download (yt-dlp) failed: %w error: %s", downloadWait, downloadErr.String())
-	}
-
-	return out.Bytes(), nil
+	return outputPath, nil
 }
 
 func fetchInfo(request DownloadRequest) (audioInfo, error) {
